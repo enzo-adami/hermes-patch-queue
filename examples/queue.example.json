@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "patches": [
+    {
+      "id": "110-gateway-timeout",
+      "file": "patches/110-gateway-timeout.patch",
+      "status": "active",
+      "effect": "gateway",
+      "tests": ["tests/gateway/test_gateway_timeout_fix.py"],
+      "upstream": "issue #1234: drop the unit once the fix is released"
+    },
+    {
+      "id": "111-cli-typo",
+      "file": "patches/111-cli-typo.patch",
+      "status": "active",
+      "effect": "cli",
+      "tests": ["tests/hermes_cli/test_cli_typo_fix.py"],
+      "alternatives": ["patches/111-cli-typo.v2.patch"]
+    },
+    {
+      "id": "112-experiment",
+      "file": "patches/112-experiment.patch",
+      "status": "disabled",
+      "effect": "gateway",
+      "tests": []
+    }
+  ]
+}

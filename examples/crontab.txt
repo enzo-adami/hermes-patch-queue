@@ -1,0 +1,13 @@
+# crontab -e, then adapt. cron does not expand variables in assignments: write PATH in full.
+# cron mails any output to MAILTO. patch-queue-check prints nothing when all is well, and the
+# preflight line below prints only when a unit is about to break or upstream could not be read.
+PATH=/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin
+MAILTO=you@example.com
+
+# Nightly update; its own output goes to a log (the README's install step creates its folder),
+# its alerts reach you through the check.
+30 4 * * *    /usr/bin/python3 -I $HOME/src/hermes-patch-queue/bin/patch-queue-update >> $HOME/.hermes/logs/patch-queue/cron.log 2>&1
+# Daily check of the night's outcome.
+0 9 * * *     /usr/bin/python3 -I $HOME/src/hermes-patch-queue/bin/patch-queue-check
+# Preflight every 6 hours (it downloads at most once every 6 hours anyway).
+15 */6 * * *  out=$(/usr/bin/python3 -I $HOME/src/hermes-patch-queue/bin/patch-queue-preflight 2>&1) || echo "$out"

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Nightly Hermes update with the patch queue, at 04:30 local time.
+  Replace /Users/YOU and the clone's path. caffeinate keeps the Mac awake while the run lasts;
+  a run missed while the Mac slept starts when it wakes.
+  Install: cp to ~/Library/LaunchAgents/, then
+    launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.hermes-patch-queue.update.plist
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.hermes-patch-queue.update</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/caffeinate</string>
+		<string>-i</string>
+		<string>/usr/bin/python3</string>
+		<string>-I</string>
+		<string>/Users/YOU/src/hermes-patch-queue/bin/patch-queue-update</string>
+	</array>
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Hour</key>
+		<integer>4</integer>
+		<key>Minute</key>
+		<integer>30</integer>
+	</dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/Users/YOU/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardOutPath</key>
+	<string>/Users/YOU/Library/Logs/hermes-patch-queue-update.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/YOU/Library/Logs/hermes-patch-queue-update.log</string>
+</dict>
+</plist>

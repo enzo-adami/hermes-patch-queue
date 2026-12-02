@@ -1,0 +1,290 @@
+#!/bin/bash
+# Rehearse an update run on a throwaway copy, now, instead of waiting for the scheduled run.
+#
+# Why: a unit can pass everywhere else and still be rejected by the scheduled run, because its
+# tests depend on where the tree lives. Here the copy is laid out like the real one,
+# <fake home>/.hermes/hermes-agent, and the real runner runs under env -i.
+# Run it before activating a unit: the verdict is the one the unit would get at the next run.
+#
+# Usage: patch-queue-rehearse [unit id to activate in the copy]
+#   The unit is activated in the copy of the queue after the already active units are placed,
+#   so without being placed first: like a unit you just activated, that the run places itself.
+#
+# Another base: PATCH_QUEUE_REHEARSE_BASE=upstream replays the run on upstream main, as
+#   patch-queue-preflight last read it (a commit sha works too). That is the run you would get if
+#   the next release came out now, tests included: where a version ported ahead is judged on the
+#   base it targets. Three differences with an ordinary rehearsal:
+#   - a unit that does not apply on that base stops nothing: the runner reports "conflict";
+#   - the test environment stays the installed version's: the summary warns when the Python
+#     dependencies changed between the two, since a red test may come from there;
+#   - no network: the base is read from the preflight's cache, which downloads it on its own.
+#
+# The copy is detached, so the runner's alert "live tree on branch HEAD, not main or a stable
+# release" can come from the copy itself: it is shown and not counted.
+# Nothing is written under HERMES_HOME; the live tree is only read (GIT_OPTIONAL_LOCKS=0).
+# Not rehearsed: "hermes update" (replaced by /usr/bin/true), the gateway restart, and the
+# test environment's network setup. The verdict covers placing the units and their tests.
+#
+# Exit: 0 when the runner finishes without a counted alert, its code otherwise; the summary is
+#   printed and kept. 2 missing prerequisite, 3 copy failed, 4 worktree failed, 5 unit refused.
+# A failed rehearsal keeps its fake home for diagnosis; any other ending leaves nothing in the clone.
+#
+# Environment (all optional):
+#   HERMES_HOME                  default ~/.hermes
+#   PATCH_QUEUE_LIVE             live checkout (default $HERMES_HOME/hermes-agent)
+#   PATCH_QUEUE_DIR              queue to rehearse (default $HERMES_HOME/patch-queue)
+#   PATCH_QUEUE_RUNNER           runner to rehearse (default: patch-queue-update next to this script)
+#   PATCH_QUEUE_TEST_PYTHON      interpreter with pytest and Hermes' test dependencies
+#                                (default: the newest $HERMES_HOME/installs/*/test-environment/gen-*/venv/bin/python)
+#   PATCH_QUEUE_CLONE            work clone for the copy (default: a bare clone of the live tree in the cache)
+#   PATCH_QUEUE_REHEARSE_BASE    see above
+#   PATCH_QUEUE_PREFLIGHT_CACHE  the preflight's cache (default: its own default)
+#   PATCH_QUEUE_REHEARSE_PATH    PATH of the rehearsed run; give it your scheduler's PATH, since a
+#                                unit's tests may need tools found there (default: the PATH of the
+#                                scheduler examples, Homebrew included)
+set -u
+EXTRA_UNIT=${1:-}
+HERE=$(cd "$(dirname "$0")" && pwd)
+H=${HERMES_HOME:-$HOME/.hermes}
+LIVE_TREE=${PATCH_QUEUE_LIVE:-$H/hermes-agent}
+QUEUE_SRC=${PATCH_QUEUE_DIR:-$H/patch-queue}
+RUNNER_SRC=${PATCH_QUEUE_RUNNER:-$HERE/patch-queue-update}
+if [ "$(uname -s)" = Darwin ]; then CACHE_ROOT="$HOME/Library/Caches/hermes-patch-queue"
+else CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/hermes-patch-queue"; fi
+PREFLIGHT_CACHE=${PATCH_QUEUE_PREFLIGHT_CACHE:-$CACHE_ROOT}
+CLONE=${PATCH_QUEUE_CLONE:-$CACHE_ROOT/rehearsal.git}
+BASE_ARG=${PATCH_QUEUE_REHEARSE_BASE:-}
+EXPECTED_ALERT="live tree on branch HEAD, not main or a stable release"
+RUN_PATH=${PATCH_QUEUE_REHEARSE_PATH:-$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}
+export GIT_OPTIONAL_LOCKS=0
+
+if [ -x /usr/bin/python3 ]; then RUNNER_PY=/usr/bin/python3; else RUNNER_PY=$(command -v python3); fi
+[ -n "$RUNNER_PY" ] || { echo "python3 not found"; exit 2; }
+[ -f "$RUNNER_SRC" ] || { echo "runner not found: $RUNNER_SRC"; exit 2; }
+[ -f "$QUEUE_SRC/queue.json" ] || { echo "queue not found: $QUEUE_SRC/queue.json"; exit 2; }
+PY=${PATCH_QUEUE_TEST_PYTHON:-$(ls -t "$H"/installs/*/test-environment/gen-*/venv/bin/python 2>/dev/null | head -1)}
+[ -n "$PY" ] && [ -x "$PY" ] || { echo "no test interpreter: set PATCH_QUEUE_TEST_PYTHON to a python with pytest and Hermes' test dependencies"; exit 2; }
+LIVE_HEAD=$(git -C "$LIVE_TREE" rev-parse HEAD) || { echo "live tree unreadable: $LIVE_TREE"; exit 2; }
+if [ ! -e "$CLONE" ] && [ -z "${PATCH_QUEUE_CLONE:-}" ]; then
+    mkdir -p "$(dirname "$CLONE")" && git clone -q --bare "$LIVE_TREE" "$CLONE" ||
+        { echo "could not create the work clone: $CLONE"; exit 2; }
+fi
+git -C "$CLONE" rev-parse --git-dir >/dev/null 2>&1 || { echo "work clone not found: $CLONE"; exit 2; }
+if [ -n "$BASE_ARG" ]; then
+    BASE_SRC="$PREFLIGHT_CACHE/upstream.git"
+    [ "$BASE_ARG" != upstream ] || BASE_ARG=refs/preflight/main
+    HEADSHA=$(git -C "$BASE_SRC" rev-parse -q --verify "$BASE_ARG^{commit}") ||
+        { echo "base not found in $BASE_SRC: $BASE_ARG (run patch-queue-preflight first)"; exit 2; }
+    TAG=
+else
+    HEADSHA=$LIVE_HEAD
+    TAG=$(git -C "$LIVE_TREE" tag --points-at HEAD | head -1)
+fi
+
+BASE=$(mktemp -d "${TMPDIR:-/tmp}/patch-queue-rehearsal.XXXXXX") || exit 2
+F=$BASE/home
+OUT=$BASE/output
+WT=$F/.hermes/hermes-agent
+
+TAG_ADDED=0
+WT_ADDED=0
+KEEP=0
+ONLY_EXPECTED=0
+cleanup() {
+    [ "$TAG_ADDED" -eq 0 ] || git -C "$CLONE" tag -d "$TAG" >/dev/null
+    [ "$KEEP" -eq 0 ] || return 0
+    if [ "$WT_ADDED" -ne 0 ]; then
+        git -C "$CLONE" worktree remove --force "$WT" || {
+            echo "worktree removal refused: copy kept in $F" >&2
+            return 0
+        }
+    fi
+    "$RUNNER_PY" -I - "$F" "$BASE" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+target, base = map(Path, sys.argv[1:3])
+assert not target.is_symlink() and not base.is_symlink(), "refusing a symbolic link"
+assert base.name.startswith("patch-queue-rehearsal."), "not a rehearsal copy"
+assert target.resolve() == base.resolve() / "home", "not this rehearsal's home"
+if target.exists():
+    shutil.rmtree(target)
+PY
+}
+trap cleanup EXIT
+
+mkdir -p "$F/.hermes/logs/patch-queue" "$F/.hermes/logs/update_receipts" "$OUT/tools" || exit 3
+: > "$OUT/tests.log"
+cp -R "$QUEUE_SRC" "$F/.hermes/patch-queue" || exit 3
+rm -f "$F/.hermes/patch-queue/.runner.lock"
+cp "$RUNNER_SRC" "$OUT/tools/patch-queue-update" || exit 3
+cp "$(dirname "$RUNNER_SRC")/queue_store.py" "$OUT/tools/queue_store.py" || exit 3
+
+git -C "$CLONE" cat-file -e "$LIVE_HEAD^{commit}" 2>/dev/null ||
+    git -C "$CLONE" fetch -q --no-tags --no-write-fetch-head "$LIVE_TREE" "$LIVE_HEAD" ||
+    { echo "commit not found: $LIVE_HEAD"; exit 3; }
+if [ -n "$BASE_ARG" ]; then
+    git -C "$CLONE" cat-file -e "$HEADSHA^{commit}" 2>/dev/null ||
+        git -C "$CLONE" fetch -q --no-tags --no-write-fetch-head "$BASE_SRC" "$HEADSHA" ||
+        { echo "base unreadable from $BASE_SRC: $HEADSHA"; exit 3; }
+fi
+# The runner recognises a stable release by its tag: the tag must exist during the rehearsal.
+if [ -n "$TAG" ] && ! git -C "$CLONE" rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+    git -C "$CLONE" fetch -q --no-tags --no-write-fetch-head "$LIVE_TREE" "refs/tags/$TAG:refs/tags/$TAG" ||
+        { echo "tag $TAG unreadable"; exit 3; }
+    TAG_ADDED=1
+fi
+git -C "$CLONE" worktree add -q --detach "$WT" "$HEADSHA" || { echo "could not add the worktree"; exit 4; }
+WT_ADDED=1
+
+# The real run-in-hermes-env syncs the environment (network): replaced here, hidden from git status.
+cat > "$WT/scripts/run-in-hermes-env" <<EOF
+#!/bin/bash
+PATH="$(dirname "$PY"):\$PATH" exec "\$@"
+EOF
+chmod +x "$WT/scripts/run-in-hermes-env"
+git -C "$WT" update-index --skip-worktree scripts/run-in-hermes-env 2>/dev/null
+
+# PATCH_QUEUE_TEST_PYTHON receives "-m pytest -q -p no:cacheprovider <tests>": this relay hands the
+# tests to the checkout's own scripts/run_tests.sh, the one a real run uses, and keeps its output.
+cat > "$OUT/tools/run-tests-relay" <<EOF
+#!/bin/bash
+shift 5
+HERMES_PYTHON="$PY" /bin/bash scripts/run_tests.sh "\$@" -q -p no:cacheprovider 2>&1 | tee -a "$OUT/tests.log"
+exit \${PIPESTATUS[0]}
+EOF
+chmod +x "$OUT/tools/run-tests-relay"
+
+"$RUNNER_PY" -I - "$F/.hermes/patch-queue/queue.json" > "$OUT/units.tsv" <<'EOF'
+import json, sys
+for e in json.load(open(sys.argv[1], encoding="utf-8"))["patches"]:
+    if e.get("status") == "active":
+        ahead = e.get("alternatives")
+        ahead = [ahead] if isinstance(ahead, str) else ahead if isinstance(ahead, (list, tuple)) else []
+        names = [e["file"]]
+        for name in ahead:
+            if isinstance(name, str) and name and name not in names:
+                names.append(name)
+        print("\t".join([e["id"], *names]))
+EOF
+# A unit is placed by its first version that fits the base: its patch, else a version ported ahead.
+while IFS=$'\t' read -r id files; do
+    placed=0
+    IFS=$'\t' read -r -a versions <<< "$files"
+    [ "${#versions[@]}" -gt 0 ] || { echo "cannot place $id: no file"; exit 5; }
+    for file in "${versions[@]}"; do
+        if git -C "$WT" apply --check "$F/.hermes/patch-queue/$file" 2>/dev/null; then
+            git -C "$WT" apply "$F/.hermes/patch-queue/$file" && placed=1
+            break
+        fi
+    done
+    if [ "$placed" -ne 1 ] && [ -n "$BASE_ARG" ]; then
+        # On another base this is a verdict, not a failure: the run would find the unit and say "conflict".
+        echo "$id" >> "$OUT/not-placed.txt"
+        continue
+    fi
+    if [ "$placed" -ne 1 ]; then
+        git -C "$WT" apply --check "$F/.hermes/patch-queue/${versions[0]}"  # git's refusal, for the unit's own patch
+        echo "cannot place $id"
+        exit 5
+    fi
+done < "$OUT/units.tsv"
+
+snapshot() {
+    "$RUNNER_PY" -I - "$1" <<'EOF'
+import hashlib, os, subprocess, sys
+root = sys.argv[1]
+out = subprocess.run(["git", "-C", root, "status", "--porcelain", "-z", "--untracked-files=all"],
+                     capture_output=True, text=True, check=True).stdout
+for record in sorted(r for r in out.split("\0") if r):
+    path = record[3:]
+    full = os.path.join(root, path)
+    digest = hashlib.sha256(open(full, "rb").read()).hexdigest()[:16] if os.path.isfile(full) else "absent"
+    print(record[:2], path, digest)
+EOF
+}
+snapshot "$LIVE_TREE" > "$OUT/live.snap"
+snapshot "$WT" > "$OUT/copy.snap"
+{
+    echo "active units: $(wc -l < "$OUT/units.tsv" | tr -d ' ')"
+    if [ -n "$BASE_ARG" ]; then
+        read -r behind ahead <<< "$(git -C "$CLONE" rev-list --left-right --count "$LIVE_HEAD...$HEADSHA")"
+        echo "base: ${HEADSHA:0:11} of $(git -C "$CLONE" show -s --format=%cd --date=format-local:'%Y-%m-%d %H:%M' "$HEADSHA"), ${ahead:-?} commits ahead of and ${behind:-?} behind the installed version (${LIVE_HEAD:0:11})"
+        [ ! -s "$OUT/not-placed.txt" ] || echo "do not apply on this base: $(tr '\n' ' ' < "$OUT/not-placed.txt")"
+        git -C "$CLONE" diff --quiet "$LIVE_HEAD" "$HEADSHA" -- pyproject.toml uv.lock ||
+            echo "WARNING Python dependencies changed since the installed version: the test environment is not this base's, a red test may come from there"
+    elif diff "$OUT/live.snap" "$OUT/copy.snap" > "$OUT/live-vs-copy.diff"; then
+        echo "live tree = base + units: identical ($(wc -l < "$OUT/live.snap" | tr -d ' ') files)"
+    else
+        echo "LIVE TREE DIFFERS from base + units: see $OUT/live-vs-copy.diff"
+    fi
+} > "$OUT/summary.txt"
+
+if [ -n "$EXTRA_UNIT" ]; then
+    "$RUNNER_PY" -I - "$F/.hermes/patch-queue/queue.json" "$EXTRA_UNIT" 2>/dev/null <<'EOF' || { echo "unknown unit: $EXTRA_UNIT"; exit 5; }
+import json, sys
+path, unit = sys.argv[1:3]
+queue = json.load(open(path, encoding="utf-8"))
+hit = [e for e in queue["patches"] if e["id"] == unit]
+assert len(hit) == 1, unit
+hit[0]["status"] = "active"
+open(path, "w", encoding="utf-8").write(json.dumps(queue, ensure_ascii=False, indent=2) + "\n")
+EOF
+    echo "activated in the copy only: $EXTRA_UNIT" >> "$OUT/summary.txt"
+fi
+
+env -i HOME="$F" PATH="$RUN_PATH" TZ="${TZ:-UTC}" \
+    PATCH_QUEUE_LIVE="$WT" PATCH_QUEUE_DIR="$F/.hermes/patch-queue" \
+    PATCH_QUEUE_REPORTS="$F/.hermes/logs/patch-queue" PATCH_QUEUE_RECEIPTS="$F/.hermes/logs/update_receipts" \
+    PATCH_QUEUE_UPDATE_CMD='["/usr/bin/true"]' PATCH_QUEUE_RESTART_CMD='["/usr/bin/true"]' \
+    PATCH_QUEUE_TEST_PYTHON="$OUT/tools/run-tests-relay" \
+    "$RUNNER_PY" -I "$OUT/tools/patch-queue-update" > "$OUT/runner.out" 2>&1
+RC=$?
+cp "$F/.hermes/logs/patch-queue/latest.json" "$OUT/latest.json" 2>/dev/null
+cp "$F"/.hermes/logs/patch-queue/tests_*.log "$OUT/" 2>/dev/null
+
+if [ -f "$OUT/latest.json" ]; then
+    "$RUNNER_PY" -I - "$OUT/latest.json" "$EXPECTED_ALERT" >> "$OUT/summary.txt" <<'EOF'
+import json, sys
+r = json.load(open(sys.argv[1], encoding="utf-8"))
+expected = sys.argv[2]  # the alert the detached copy explains
+print("branch", r.get("branch"), "| tag", r.get("release_tag") or "-", "| outside the queue",
+      len(r.get("wip_outside_queue") or []))
+for p in r.get("patches", []):
+    tail = (p.get("tests_tail") or "").splitlines()
+    summary = next((l for l in tail if "failed" in l or "passed" in l), "")
+    print(" ", p["id"], "=", p["state"], "| tests", p.get("tests"), "|", summary[:110])
+    if p.get("file"):
+        print("      version ported ahead taken:", p["file"])
+    elif len(p.get("versions") or []) > 1:
+        print("      versions tried:", ", ".join("%s = %s" % (v.get("file"), v.get("state")) for v in p["versions"]))
+print("alerts:", len(r.get("alerts", [])))
+for a in r.get("alerts", []):
+    print("  explained by the detached copy, not counted:" if a == expected else "  ALERT", a[:400])
+for n in r.get("notices", []):
+    print("  note:", n[:400])
+if r.get("alerts") == [expected]:
+    sys.exit(7)
+EOF
+    [ "$?" -ne 7 ] || ONLY_EXPECTED=1
+else
+    echo "no runner report: see $OUT/runner.out" >> "$OUT/summary.txt"
+fi
+{
+    echo "test summaries seen: $(grep -c '^=== Summary' "$OUT/tests.log")"
+    echo "runner rc=$RC"
+} >> "$OUT/summary.txt"
+if [ "$RC" -eq 1 ] && [ "$ONLY_EXPECTED" -eq 1 ]; then
+    # The runner exits 1 on any alert; the only one here is the one the detached copy explains.
+    RC=0
+    echo "verdict: 0, the only alert comes from the detached copy" >> "$OUT/summary.txt"
+fi
+
+if [ "$RC" -ne 0 ]; then
+    KEEP=1
+    echo "fake home kept for diagnosis: $F" >> "$OUT/summary.txt"
+    echo "to remove afterwards: git -C $CLONE worktree remove --force $WT" >> "$OUT/summary.txt"
+fi
+cat "$OUT/summary.txt"
+echo "outputs: $OUT"
+exit "$RC"

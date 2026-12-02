@@ -1,0 +1,13 @@
+# Hermes update with the patch queue, started by hermes-patch-queue-update.timer.
+# Copy both files to ~/.config/systemd/user/ and adjust the clone's path (%h is your home).
+# Exit 1 (an alert in the report) marks the service failed: systemctl --user --failed shows it.
+# A stop sends SIGTERM: the run puts back the units it had taken off before it exits.
+[Unit]
+Description=Hermes update with the local patch queue
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -I %h/src/hermes-patch-queue/bin/patch-queue-update
+TimeoutStartSec=4h
+Nice=10

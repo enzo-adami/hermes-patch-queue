@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""Tell, ahead of time, whether your local Hermes patches will still apply on the next release.
+
+Each run of patch-queue-update takes the queue's units off the live tree, installs the latest
+upstream version, then puts the units back. A unit whose lines upstream rewrote no longer
+applies: the run sets it aside, reports red, and the fix stops running. Such upstream changes
+usually reach the main branch days before they reach a release.
+
+This preflight tries the queue in advance: it reads upstream main, applies the active units on
+it in queue order, and exits 1 as soon as a unit no longer applies, naming the first upstream
+commit that broke it. You then have until the next release to port the unit (add a version
+ported ahead in its "alternatives").
+
+Exit 0: every active unit applies on a main read less than --max-age-hours ago.
+Exit 1: a unit no longer applies, or the preflight cannot see (upstream not read, queue unreadable).
+
+It writes only to its cache (--cache; safe to delete, it rebuilds), never to the live tree or the
+queue. The live tree lends its git objects read-only; only the difference with upstream main is
+downloaded, at most once every --every-hours. It takes no Hermes lock.
+
+Limit: it proves that a unit applies, not that its tests pass. A change that lets the patch
+apply but breaks its behaviour only shows in the update run (state rejected_tests).
+
+    patch-queue-preflight                the check (last line: the verdict)
+    patch-queue-preflight --report       the detail per unit, to port a unit
+    patch-queue-preflight --base <sha>   a trial on a given commit, recording nothing
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+GIT = shutil.which("git") or "/usr/bin/git"
+UPSTREAM = "https://github.com/NousResearch/hermes-agent.git"
+REF_MAIN = "refs/preflight/main"
+REF_LIVE = "refs/preflight/live"
+# Network settings a fetch may need; everything else in the environment is left out.
+PASSTHROUGH = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "no_proxy", "NO_PROXY",
+               "all_proxy", "ALL_PROXY", "SSH_AUTH_SOCK", "GIT_SSH_COMMAND", "SSL_CERT_FILE",
+               "SSL_CERT_DIR", "GIT_SSL_CAINFO")
+
+
+class Blind(Exception):
+    """The preflight cannot judge: that is not a pass."""
+
+
+def env_path(name: str, default: Path) -> Path:
+    value = os.environ.get(name)
+    return Path(os.path.expanduser(value)) if value else default
+
+
+def default_paths() -> tuple[Path, Path, Path]:
+    hermes_home = env_path("HERMES_HOME", Path.home() / ".hermes")
+    live = env_path("PATCH_QUEUE_LIVE", hermes_home / "hermes-agent")
+    queue = env_path("PATCH_QUEUE_DIR", hermes_home / "patch-queue") / "queue.json"
+    if sys.platform == "darwin":
+        cache = Path.home() / "Library/Caches/hermes-patch-queue"
+    else:
+        cache = env_path("XDG_CACHE_HOME", Path.home() / ".cache") / "hermes-patch-queue"
+    return live, queue, cache
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def hours_since(text):
+    return (now() - datetime.datetime.fromisoformat(text)).total_seconds() / 3600
+
+
+def when(epoch):
+    return datetime.datetime.fromtimestamp(int(epoch)).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def git(repo, *args, index=None, timeout=60):
+    env = {"HOME": str(Path.home()), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+    env.update({k: os.environ[k] for k in PASSTHROUGH if k in os.environ})
+    if index:
+        env["GIT_INDEX_FILE"] = index
+    return subprocess.run([GIT, "-C", str(repo), *args], env=env, capture_output=True, text=True,
+                          timeout=timeout, stdin=subprocess.DEVNULL)
+
+
+def version_names(unit):
+    """The unit's patch, then its versions ported ahead: the update takes the first that applies.
+
+    Read exactly as the update runner reads them: names, each once, in order.
+    """
+    names = [unit["file"]]
+    ahead = unit.get("alternatives")
+    if isinstance(ahead, str):
+        ahead = [ahead]  # one name written without its list
+    for name in ahead if isinstance(ahead, (list, tuple)) else []:
+        if isinstance(name, str) and name and name not in names:
+            names.append(name)
+    return names
+
+
+def read_queue(path):
+    """The active units, in order. The runner rewrites this file during a run: retry before concluding."""
+    error = None
+    for _ in range(3):
+        try:
+            queue = json.loads(Path(path).read_text(encoding="utf-8"))
+            return [u for u in queue["patches"] if u.get("status") == "active"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            error = e
+            time.sleep(1)
+    raise Blind("queue unreadable: %s" % error)
+
+
+def fingerprint(units, folder):
+    h = hashlib.sha256()
+    for u in units:
+        h.update(str(u.get("id")).encode())
+        for f in version_names(u):
+            p = Path(folder) / f
+            h.update(f.encode())
+            h.update(hashlib.sha256(p.read_bytes()).digest() if p.is_file() else b"absent")
+    return h.hexdigest()
+
+
+def objects_dir(live):
+    r = git(live, "rev-parse", "--git-path", "objects")
+    path = Path(live) / r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+    if path is None or not path.is_dir():
+        raise Blind("live tree not found: %s" % live)
+    return path.resolve()
+
+
+def prepare_cache(cache, live):
+    objects = objects_dir(live)
+    repo = Path(cache) / "upstream.git"
+    if not (repo / "HEAD").is_file():
+        Path(cache).mkdir(parents=True, exist_ok=True)
+        r = git(cache, "init", "--bare", "-q", str(repo))
+        if r.returncode:
+            raise Blind("cannot create the cache: %s" % r.stderr.strip()[-200:])
+    alternates = repo / "objects" / "info" / "alternates"
+    wanted = str(objects) + "\n"
+    if not alternates.is_file() or alternates.read_text(encoding="utf-8") != wanted:
+        alternates.parent.mkdir(parents=True, exist_ok=True)
+        alternates.write_text(wanted, encoding="utf-8")
+    return repo
+
+
+def live_head(live):
+    r = git(live, "rev-parse", "--verify", "HEAD^{commit}")
+    if r.returncode:
+        raise Blind("live tree unreadable: %s" % r.stderr.strip()[-200:])
+    return r.stdout.strip()
+
+
+def upstream_url(live, wanted):
+    if wanted:
+        return wanted
+    r = git(live, "config", "--get", "remote.origin.url")
+    return r.stdout.strip() or UPSTREAM
+
+
+def fetch(repo, url, branch, live_sha):
+    """Download only the difference: the live head is announced as already known."""
+    git(repo, "update-ref", REF_LIVE, live_sha)
+    try:
+        r = git(repo, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "credential.helper=",
+                "-c", "protocol.ext.allow=never",
+                "fetch", "-q", "--no-tags", url, "+refs/heads/%s:%s" % (branch, REF_MAIN), timeout=75)
+    except subprocess.TimeoutExpired:
+        return "timed out"
+    if r.returncode:
+        lines = [x for x in r.stderr.strip().splitlines() if x.strip()]
+        return (lines[-1] if lines else "exit code %d" % r.returncode)[:160]
+    return None
+
+
+def attempt(repo, base, units, folder, tmp):
+    """Apply the units on `base` in a throwaway index, as the update does: a unit that fails is skipped."""
+    index = os.path.join(tmp, "index")
+    if os.path.exists(index):
+        os.remove(index)
+    r = git(repo, "read-tree", base, index=index)
+    if r.returncode:
+        raise Blind("base unreadable %s: %s" % (base[:12], r.stderr.strip()[-200:]))
+    results = []
+    for u in units:
+        state, taken, detail = "conflict", None, ""
+        for f in version_names(u):
+            p = Path(folder) / f
+            if not p.is_file():
+                detail = detail or "missing file: %s" % f
+                continue
+            if git(repo, "apply", "--cached", "--check", "-R", str(p), index=index).returncode == 0:
+                state, taken = "already_upstream", f  # upstream already carries this exact change
+                break
+            trial = git(repo, "apply", "--cached", "--check", str(p), index=index)
+            if trial.returncode == 0 and git(repo, "apply", "--cached", str(p), index=index).returncode == 0:
+                state, taken = "applies", f
+                break
+            detail = detail or trial.stderr.strip()[-600:]
+        results.append({"id": u["id"], "state": state, "file": taken or u["file"],
+                        "detail": detail if state == "conflict" else ""})
+    return results
+
+
+def describe(repo, sha):
+    r = git(repo, "log", "-1", "--format=%H%x09%ct%x09%s", sha)
+    if r.returncode:
+        return {"sha": sha}
+    h, t, subject = (r.stdout.strip().split("\t", 2) + ["", ""])[:3]
+    return {"sha": h, "date": int(t or 0), "subject": subject[:160]}
+
+
+def first_culprits(repo, good, bad, units, folder, tmp, broken, deadline):
+    """For each broken unit, the first commit of main (first-parent) on which it no longer applies."""
+    r = git(repo, "rev-list", "--first-parent", "--reverse", "%s..%s" % (good, bad))
+    chain = r.stdout.split()
+    if r.returncode or not chain:
+        return {}
+    seen = {}
+
+    def applies(i, uid):
+        if i not in seen:
+            seen[i] = {x["id"]: x["state"] != "conflict" for x in attempt(repo, chain[i], units, folder, tmp)}
+        return seen[i].get(uid, False)
+
+    found = {}
+    for uid in broken:
+        low, high = -1, len(chain) - 1  # low: applies (the installed version); high: no longer applies
+        while high - low > 1:
+            if time.time() > deadline:
+                return found
+            middle = (low + high) // 2
+            if applies(middle, uid):
+                low = middle
+            else:
+                high = middle
+        found[uid] = describe(repo, chain[high])
+    return found
+
+
+def judge(repo, base, live_sha, units, folder, known=None, budget=40):
+    """The full verdict on `base`. `known`: culprits already found, not searched again."""
+    with tempfile.TemporaryDirectory(prefix="patch-queue-preflight-") as tmp:
+        results = attempt(repo, base, units, folder, tmp)
+        broken = [x["id"] for x in results if x["state"] == "conflict"]
+        if broken:
+            on_live = {x["id"]: x["state"] for x in attempt(repo, live_sha, units, folder, tmp)}
+            known = known or {}
+            to_search = [u for u in broken if on_live.get(u) != "conflict" and u not in known]
+            found = first_culprits(repo, live_sha, base, units, folder, tmp, to_search,
+                                   time.time() + budget) if to_search else {}
+            for x in results:
+                if x["state"] != "conflict":
+                    continue
+                if on_live.get(x["id"]) == "conflict":
+                    x["already_broken"] = True  # does not apply on the installed version either
+                elif x["id"] in known:
+                    x["culprit"] = known[x["id"]]
+                elif x["id"] in found:
+                    x["culprit"] = found[x["id"]]
+    ahead = git(repo, "rev-list", "--count", "%s..%s" % (live_sha, base))
+    # Upstream older than the installed version teaches nothing: wrong URL or wrong branch.
+    behind = base != live_sha and git(repo, "merge-base", "--is-ancestor", base, live_sha).returncode == 0
+    # A search cut by its budget: the next pass resumes it, keeping the culprits already found.
+    incomplete = any(x["state"] == "conflict" and not x.get("culprit") and not x.get("already_broken")
+                     for x in results)
+    return {"base": describe(repo, base), "live": live_sha, "units": results, "behind": behind,
+            "incomplete": incomplete,
+            "ahead": int(ahead.stdout.strip() or 0) if ahead.returncode == 0 else None}
+
+
+def sentence(verdict, age_h=None):
+    units = verdict["units"]
+    broken = [x for x in units if x["state"] == "conflict"]
+    base = verdict["base"]
+    read = "upstream of %s (%s%s)" % (when(base.get("date", 0)), base["sha"][:8],
+                                      ", read %.0f h ago" % age_h if age_h is not None else "")
+    if not broken:
+        return "all %d active units apply on %s" % (len(units), read)
+    names = []
+    for x in broken:
+        c = x.get("culprit")
+        if c:
+            names.append("%s (since %s of %s)" % (x["id"], c["sha"][:8], when(c.get("date", 0))[:10]))
+        elif x.get("already_broken"):
+            names.append("%s (already fails on the installed version)" % x["id"])
+        else:
+            names.append(x["id"])
+    return "%d of %d units will no longer apply on the next release: %s · %s" % (
+        len(broken), len(units), ", ".join(names), read)
+
+
+def report(verdict):
+    base = verdict["base"]
+    print("Upstream: %s, %s, %s" % (base["sha"][:12], when(base.get("date", 0)), base.get("subject", "")))
+    print("Installed version: %s; upstream is %s commits ahead" % (verdict["live"][:12], verdict.get("ahead")))
+    words = {"applies": "applies", "already_upstream": "already upstream, identical",
+             "conflict": "NO LONGER APPLIES"}
+    for x in verdict["units"]:
+        print("- %s: %s (%s)" % (x["id"], words[x["state"]], x["file"]))
+        if x["state"] != "conflict":
+            continue
+        c = x.get("culprit")
+        if c:
+            print("    first upstream change to blame: %s, %s, %s"
+                  % (c["sha"][:12], when(c.get("date", 0)), c.get("subject", "")))
+        if x.get("already_broken"):
+            print("    already fails on the installed version: the update run is red now")
+        for line in x["detail"].splitlines()[:8]:
+            print("    | " + line[:200])
+    if any(x["state"] == "conflict" for x in verdict["units"]):
+        print("Before the next release: port the unit and add it to the unit's \"alternatives\" "
+              "(README, \"When a unit stops applying\").")
+
+
+def write_state(path, state):
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def one_pass(a, state, repo, live, live_sha, units, folder, trace, state_path):
+    """Fetch when due, judge when something changed, record. Returns the new state.
+
+    `read_at` moves only when both the fetch AND the judgement succeeded: a preflight that reads
+    upstream without being able to judge it ages like one that reads nothing.
+    """
+    new = dict(state, schema=1)
+    read = state.get("read_at")
+    fresh = None
+    if not a.offline and (a.force or not read or hours_since(read) >= a.every_hours):
+        new["tried_at"] = now().isoformat()
+        new["failure"] = fetch(repo, upstream_url(live, a.url), a.branch, live_sha)
+        if new["failure"] is None:
+            fresh = new["tried_at"]
+        else:
+            write_state(state_path, dict(state, schema=1, tried_at=new["tried_at"], failure=new["failure"]))
+    base = git(repo, "rev-parse", "--verify", "-q", REF_MAIN + "^{commit}").stdout.strip()
+    if base:
+        old = state.get("verdict") or {}
+        same_units = state.get("fingerprint") == trace and old.get("live") == live_sha
+        if not (same_units and old.get("base", {}).get("sha") == base) or old.get("incomplete"):
+            known = {x["id"]: x["culprit"] for x in old.get("units", []) if x.get("culprit")} if same_units else {}
+            new["verdict"] = judge(repo, base, live_sha, units, folder, known, a.search_budget)
+            new["fingerprint"] = trace
+            new["judged_at"] = now().isoformat()
+        if fresh:
+            new["read_at"] = fresh
+    write_state(state_path, new)
+    return new
+
+
+def check(a):
+    cache = Path(os.path.expanduser(a.cache))
+    live = Path(os.path.expanduser(a.live))
+    queue = Path(os.path.expanduser(a.queue))
+    folder = queue.parent
+    state_path = cache / "state.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or state.get("schema") != 1:
+            state = {}
+    except (OSError, ValueError):
+        state = {}
+
+    problem = None
+    try:
+        repo = prepare_cache(cache, live)
+        live_sha = live_head(live)
+        units = read_queue(queue)
+        trace = fingerprint(units, folder)
+        with open(cache / "lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                alone = True
+            except BlockingIOError:
+                alone = False  # another pass is working: answer from the recorded state
+            if alone:
+                state = one_pass(a, state, repo, live, live_sha, units, folder, trace, state_path)
+    except Blind as e:
+        problem = str(e)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        problem = "%s: %s" % (type(e).__name__, e)
+
+    verdict = state.get("verdict")
+    read = state.get("read_at")
+    if not verdict or not read:
+        print("upstream never read: %s" % (problem or state.get("failure") or "no successful attempt"))
+        return 1
+    age = hours_since(read)
+    if a.report:
+        report(verdict)
+    tail = ""
+    if problem:
+        tail = " · preflight hindered: %s" % problem[:120]
+    elif state.get("failure"):
+        tail = " · last fetch failed: %s" % state["failure"][:100]
+    if age > a.max_age_hours:
+        print("upstream not read for %.0f h (limit %.0f h)%s · before that: %s"
+              % (age, a.max_age_hours, tail, sentence(verdict)))
+        return 1
+    if verdict.get("behind"):
+        base = verdict["base"]
+        print("the upstream read (%s of %s) is older than the installed version: the preflight cannot see ahead%s"
+              % (base["sha"][:8], when(base.get("date", 0)), tail))
+        return 1
+    print(sentence(verdict, age) + tail)
+    return 1 if any(x["state"] == "conflict" for x in verdict["units"]) else 0
+
+
+def trial_on_base(a):
+    """A free trial on one commit: nothing is downloaded or recorded."""
+    cache = Path(os.path.expanduser(a.cache))
+    live = Path(os.path.expanduser(a.live))
+    queue = Path(os.path.expanduser(a.queue))
+    try:
+        repo = prepare_cache(cache, live)
+        r = git(repo, "rev-parse", "--verify", "-q", a.base + "^{commit}")
+        if not r.stdout.strip():
+            raise Blind("commit unknown to the cache: %s (run the preflight once, or give a full sha)" % a.base)
+        verdict = judge(repo, r.stdout.strip(), live_head(live), read_queue(queue), queue.parent, None,
+                        a.search_budget)
+    except Blind as e:
+        print(str(e))
+        return 1
+    report(verdict)
+    print(sentence(verdict))
+    return 1 if any(x["state"] == "conflict" for x in verdict["units"]) else 0
+
+
+def main(argv=None):
+    live, queue, cache = default_paths()
+    ap = argparse.ArgumentParser(prog="patch-queue-preflight", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--queue", default=str(queue), help="queue.json (default: %(default)s)")
+    ap.add_argument("--live", default=str(live), help="the live Hermes checkout (default: %(default)s)")
+    ap.add_argument("--cache", default=str(cache), help="where the preflight keeps its state (default: %(default)s)")
+    ap.add_argument("--url", default=None, help="upstream URL; default: the live tree's origin")
+    ap.add_argument("--branch", default="main")
+    ap.add_argument("--every-hours", type=float, default=6, help="fetch at most this often (default: 6)")
+    ap.add_argument("--max-age-hours", type=float, default=72,
+                    help="red when upstream was not read for this long (default: 72)")
+    ap.add_argument("--search-budget", type=float, default=40,
+                    help="seconds per pass to search for the first upstream change to blame (default: 40)")
+    ap.add_argument("--offline", action="store_true", help="download nothing")
+    ap.add_argument("--force", action="store_true", help="fetch now")
+    ap.add_argument("--report", action="store_true", help="the detail per unit")
+    ap.add_argument("--base", default=None, help="try the queue on this commit, recording nothing")
+    a = ap.parse_args(argv)
+    return trial_on_base(a) if a.base else check(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

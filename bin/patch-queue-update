@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+"""Update Hermes Agent with its native updater and keep your local patches, one unit at a time.
+
+The update always goes through; your local patches follow it one by one.
+
+1. Take the queue's active patches off the live tree, in reverse order. A patch already
+   contained in HEAD is left alone.
+2. Whatever is still modified is work outside the queue: the native update stashes it
+   (--keep-stash) and never reapplies it blindly. The run reports it when a stash exists.
+3. Run the native update: `hermes update --yes --keep-stash`.
+4. Reapply each unit, in queue order:
+   - already in HEAD, and HEAD is in origin/main: absorbed upstream, retired from the queue;
+     already in HEAD but HEAD is not proven upstream: kept;
+   - applies: applied, then its tests run; if they fail, it comes off the tree and is reported;
+   - does not apply: conflict; that unit alone is set aside and reported, the others stay.
+   A unit can carry versions ported ahead ("alternatives": the same fix rebased on the coming
+   upstream). The first version that applies and passes its tests is taken. A version taken
+   ahead becomes the unit's patch; the former one stays in reserve.
+5. Restart the gateway (native command) only when the code it serves differs from the tree.
+6. Write a JSON report (<reports>/run_<stamp>.json and latest.json), read by patch-queue-check.
+
+If the run fails, or receives SIGINT or SIGTERM, between step 1 and the end of step 4, it
+reapplies the units not settled yet before exiting. An interrupted run never restarts the
+gateway. A run that cannot start (lock held, queue unreadable) still leaves a "skipped" report.
+
+macOS: the native update stops the Hermes desktop app when it swaps the bundle. If the app was
+open before the run, it is reopened afterwards. An unreadable app inventory never skips the run.
+
+Environment (all optional):
+  HERMES_HOME              Hermes home (default ~/.hermes)
+  PATCH_QUEUE_LIVE         live checkout (default $HERMES_HOME/hermes-agent)
+  PATCH_QUEUE_DIR          queue directory with queue.json and patches/ (default $HERMES_HOME/patch-queue)
+  PATCH_QUEUE_REPORTS      report directory (default $HERMES_HOME/logs/patch-queue)
+  PATCH_QUEUE_RECEIPTS     native update receipts (default $HERMES_HOME/logs/update_receipts)
+  PATCH_QUEUE_UPDATE_CMD   update command as a JSON list (default: hermes update --yes --keep-stash)
+  PATCH_QUEUE_RESTART_CMD  restart command as a JSON list (default: hermes gateway restart)
+  PATCH_QUEUE_TEST_PYTHON  run plain pytest with this interpreter instead of scripts/run_tests.sh
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+# The queue format has one owner, shared with the tests.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import queue_store
+finally:
+    sys.path.pop(0)
+
+
+def _env_path(name: str, default: Path) -> Path:
+    value = os.environ.get(name)
+    return Path(os.path.expanduser(value)) if value else default
+
+
+def _env_command(name: str, default: list[str]) -> list[str]:
+    if name not in os.environ:
+        return default
+    value = json.loads(os.environ[name])
+    if not isinstance(value, list) or not value or not all(isinstance(x, str) and x for x in value):
+        raise SystemExit(f"{name} must be a non-empty JSON list of strings")
+    return value
+
+
+HOME = Path.home()
+HERMES_HOME = _env_path("HERMES_HOME", HOME / ".hermes")
+LIVE = _env_path("PATCH_QUEUE_LIVE", HERMES_HOME / "hermes-agent")
+QUEUE_DIR = _env_path("PATCH_QUEUE_DIR", HERMES_HOME / "patch-queue")
+REPORTS = _env_path("PATCH_QUEUE_REPORTS", HERMES_HOME / "logs/patch-queue")
+RECEIPTS = _env_path("PATCH_QUEUE_RECEIPTS", HERMES_HOME / "logs/update_receipts")
+# The installer puts a launcher in the checkout; a scheduler's PATH rarely has `hermes`.
+_LAUNCHER = LIVE / ".hermes/bin/hermes"
+HERMES = str(_LAUNCHER) if _LAUNCHER.exists() else (shutil.which("hermes") or "hermes")
+UPDATE_CMD = _env_command("PATCH_QUEUE_UPDATE_CMD", [HERMES, "update", "--yes", "--keep-stash"])
+RESTART_CMD = _env_command("PATCH_QUEUE_RESTART_CMD", [HERMES, "gateway", "restart"])
+# Default: the checkout's own test runner, which activates the test environment that matches
+# the updated tree. PATCH_QUEUE_TEST_PYTHON runs plain pytest under that interpreter instead.
+TEST_PYTHON = os.environ.get("PATCH_QUEUE_TEST_PYTHON", "")
+GIT = shutil.which("git") or "/usr/bin/git"
+LOCK_NAME = ".runner.lock"
+NO_TESTS = "no pytest tests declared"
+UPDATE_TIMEOUT = 3 * 3600
+TEST_TIMEOUT = 900
+RESTART_TIMEOUT = 1800
+UNTESTED_RETRY_SECONDS = 60
+GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+# Mirrors STABLE_TAG_RE in hermes_cli/update_channel.py, which this interpreter cannot import.
+STABLE_TAG_RE = re.compile(r"^v(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$")
+
+
+class DesktopInventoryUnknown(RuntimeError):
+    """The app inventory could not be read: its environment may be what this update repairs."""
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def git(*args: str, timeout: int = 300) -> subprocess.CompletedProcess:
+    return subprocess.run([GIT, "-C", str(LIVE), *args], capture_output=True, text=True,
+                          env=GIT_ENV, timeout=timeout)
+
+
+def apply_ok(patch: Path, *flags: str) -> bool:
+    return git("apply", "--check", *flags, str(patch)).returncode == 0
+
+
+def apply(patch: Path, *flags: str) -> bool:
+    return git("apply", *flags, str(patch)).returncode == 0
+
+
+def version_names(entry: dict) -> list[str]:
+    return queue_store.version_names(entry)
+
+
+def sitting_first(names: list[str]) -> list[str]:
+    """The same versions, the one sitting in the tree first.
+
+    Two versions can produce the same lines and differ by the lines they replace. The one in
+    the tree has its result in the working tree and its starting lines in HEAD: only that one
+    comes off cleanly.
+    """
+    if len(names) > 1:
+        for name in names:
+            if apply_ok(QUEUE_DIR / name, "-R") and apply_ok(QUEUE_DIR / name, "--cached"):
+                return [name, *[n for n in names if n != name]]
+    return names
+
+
+def porcelain() -> list[str]:
+    out = git("status", "--porcelain", "--untracked-files=all").stdout
+    return [line for line in out.splitlines() if line.strip()]
+
+
+def stash_shas() -> list[str]:
+    return git("stash", "list", "--format=%H %gs").stdout.splitlines()
+
+
+def release_tag_at_head() -> str:
+    """The stable tag HEAD sits on, if any: the stable channel lands detached on its release."""
+    return next((tag for tag in git("tag", "--points-at", "HEAD").stdout.split()
+                 if STABLE_TAG_RE.match(tag)), "")
+
+
+def load_queue() -> dict:
+    return queue_store.load_queue(QUEUE_DIR)
+
+
+def save_queue(queue: dict) -> None:
+    queue_store.save_queue(QUEUE_DIR, queue)
+
+
+def run_tests(tests: list[str]) -> tuple[str, str]:
+    """('pass' | 'fail' | 'untested', tail of the output)."""
+    if not tests:
+        return "untested", NO_TESTS
+    env = {k: v for k, v in os.environ.items() if k != "HERMES_PYTHON"}
+    env.update(TZ="UTC", LANG="C.UTF-8", PYTHONHASHSEED="0")
+    if TEST_PYTHON:
+        cmd = [TEST_PYTHON, "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests]
+    else:
+        cmd = [str(LIVE / "scripts/run_tests.sh"), *tests, "-q", "-p", "no:cacheprovider"]
+    for attempt in (1, 2):
+        try:
+            res = subprocess.run(cmd, cwd=str(LIVE), capture_output=True, text=True, env=env,
+                                 timeout=TEST_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return "fail", f"timeout {TEST_TIMEOUT}s"
+        except OSError as exc:
+            return "untested", f"test runner unavailable: {exc}"
+        text = res.stdout + res.stderr
+        lines = text.strip().splitlines()
+        summary = [line for line in lines if line.startswith("=== Summary")]
+        # No summary: the test environment never came up (a failed wheel download, say). One more try.
+        if TEST_PYTHON or summary or attempt == 2:
+            break
+        time.sleep(UNTESTED_RETRY_SECONDS)
+    diagnostics = [line for line in lines if "FAILED" in line or "ERROR" in line]
+    if TEST_PYTHON:  # pytest: 0 pass, 1 tests failed, anything else means the run itself broke
+        verdict = {0: "pass", 1: "fail"}.get(res.returncode, "untested")
+        return verdict, with_output(verdict, tests, text,
+                                    "\n".join(dict.fromkeys([*diagnostics, *lines[-3:]])))
+    if not summary:  # the runner never judged the tests: not a pass, and not the patch's fault
+        tail = "runner printed no summary:\n" + "\n".join(dict.fromkeys([*diagnostics, *lines[-3:]]))
+        return "untested", with_output("untested", tests, text, tail)
+    verdict = "pass" if res.returncode == 0 else "fail"
+    return verdict, with_output(verdict, tests, text, "\n".join([summary[-1], *diagnostics]))
+
+
+def with_output(verdict: str, tests: list[str], text: str, tail: str) -> str:
+    """A failed or unjudged run keeps its whole output next to the reports: the tail names the
+    failing tests, rarely their cause."""
+    if verdict == "pass":
+        return tail
+    digest = hashlib.sha256("\n".join(tests).encode()).hexdigest()[:8]
+    path = REPORTS / f"tests_{dt.datetime.now().strftime('%Y%m%dT%H%M%S_%f')}_{digest}.log"
+    try:
+        REPORTS.mkdir(parents=True, exist_ok=True)
+        path.write_text(text[-2_000_000:], encoding="utf-8")
+    except OSError as exc:
+        return f"{tail}\nfull output not kept: {exc}"
+    return f"{tail}\nfull output: {path}"
+
+
+def write_report(report: dict, stamp: str) -> None:
+    """run_<stamp>.json, then latest.json replaced atomically through a temp file of our own."""
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    (REPORTS / f"run_{stamp}.json").write_text(text, encoding="utf-8")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=REPORTS,
+                                     prefix=".latest-", delete=False) as handle:
+        handle.write(text)
+        tmp = Path(handle.name)
+    try:
+        os.replace(tmp, REPORTS / "latest.json")
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def write_early_report(state: str, reason: str) -> None:
+    stamp = dt.datetime.now().strftime("%Y%m%dT%H%M%S_%f")
+    write_report({"schema": 1, "started_at": now_iso(), "finished_at": now_iso(), "state": state,
+                  "alerts": [reason], "notices": [], "patches": []}, stamp)
+
+
+def new_receipts(since: float) -> list[dict]:
+    found = []
+    for f in sorted(RECEIPTS.glob("update_*.json")):
+        try:
+            if f.stat().st_mtime < since:
+                continue
+            d = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(d, dict):
+            continue
+        found.append({"file": f.name, "outcome": d.get("outcome"), "stop_reason": d.get("stop_reason"),
+                      "user_action": d.get("user_action")})
+    return found
+
+
+def place(entry: dict, patch: Path, report: dict) -> dict:
+    """Try one version of a unit on the updated tree; the state says what became of it."""
+    res: dict = {}
+    if apply_ok(patch, "--cached", "-R"):
+        # A local-only commit can disappear on the next native sync. Retire only when that HEAD
+        # is proven upstream; an unknown or stale ref keeps the unit, to be safe.
+        upstream = git("merge-base", "--is-ancestor", report["head_after"], "origin/main")
+        if upstream.returncode == 0:
+            res["state"] = "absorbed"
+        else:
+            res.update(state="already_applied", retained_local_head=True)
+    elif apply_ok(patch):
+        if not apply(patch):
+            res["state"] = "conflict"
+            res["detail"] = "git apply failed after a successful --check"
+        else:
+            verdict, tail = run_tests(entry.get("tests") or [])
+            res["tests"], res["tests_tail"] = verdict, tail
+            if verdict == "fail":
+                res["state"] = "rejected_tests"
+                if not apply(patch, "-R"):
+                    res["left_in_tree"] = True  # no other version may be tried on top of it
+            else:
+                res["state"] = "applied"
+    elif apply_ok(patch, "-R"):
+        res["state"] = "already_applied"
+    else:
+        res["state"] = "conflict"
+        res["detail"] = git("apply", "--check", str(patch)).stderr.strip()[-600:]
+    return res
+
+
+def file_digest(name: str) -> str | None:
+    try:
+        return hashlib.sha256((QUEUE_DIR / name).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def adopt_version(entry: dict, name: str, report: dict) -> str:
+    """A version ported ahead now fits the tree: it becomes the unit's patch, the former stays in reserve."""
+    former, names = entry["file"], version_names(entry)
+    before, after = file_digest(former), file_digest(name)
+    entry["file"] = name
+    entry["alternatives"] = [n for n in names if n != name]
+    if before and after:
+        for key, value in list(entry.items()):  # a digest that followed the patch keeps following it
+            if value == before:
+                entry[key] = after
+    entry["adopted_version"] = {"on": now_iso(), "from": former, "head": report.get("head_after"),
+                                "sha256": after}
+    return name
+
+
+def unapply(active: list[dict], report: dict) -> None:
+    for entry in reversed(active):
+        for name in sitting_first(version_names(entry)):  # whichever version an earlier run placed
+            patch = QUEUE_DIR / name
+            if apply_ok(patch, "--cached", "-R"):
+                report["in_head_before"].append(entry["id"])
+                break
+            if apply_ok(patch, "-R") and apply(patch, "-R"):
+                report["unapplied"].append(entry["id"])
+                break
+        else:
+            report["absent_before"].append(entry["id"])
+
+
+def reapply(active: list[dict], report: dict, queue: dict) -> None:
+    for entry in active:
+        names = version_names(entry)
+        results: dict[str, dict] = {}
+        for name in sitting_first(names):
+            taken = results[name] = place(entry, QUEUE_DIR / name, report)
+            if taken["state"] not in ("conflict", "rejected_tests") or taken.get("left_in_tree"):
+                break
+        else:
+            name = names[0]  # no version holds: the unit's own patch tells why
+            taken = results[name]
+        res = {"id": entry["id"], "effect": entry.get("effect", "gateway"), **taken}
+        if len(names) > 1:
+            res["versions"] = [{"file": n, **{k: r[k] for k in ("state", "detail", "tests_tail", "left_in_tree")
+                                              if k in r}}
+                               for n, r in results.items()]
+        if res["state"] == "absorbed":
+            entry.update(status="retired", retired_on=now_iso(), retired_head=report["head_after"])
+        elif name != names[0] and res["state"] in ("applied", "already_applied"):
+            res["file"] = adopt_version(entry, name, report)
+        report["patches"].append(res)
+    save_queue(queue)
+
+
+def rescue_reapply(active: list[dict], report: dict, queue: dict) -> None:
+    """Reapply every unit this run has not settled yet; a failing unit is set aside, never the rest."""
+    while True:
+        remaining = [e for e in active if e.get("id") not in {p["id"] for p in report["patches"]}]
+        try:
+            reapply(remaining, report, queue)
+            return
+        except Exception as exc:
+            settled = {p["id"] for p in report["patches"]}
+            culprit = next((e for e in remaining if e.get("id") not in settled), None)
+            if culprit is None:  # every unit settled: only the queue write failed
+                report["alerts"].append(f"queue not saved after the rescue reapply: {exc!r}")
+                return
+            report["patches"].append({"id": culprit.get("id"), "effect": culprit.get("effect", "gateway"),
+                                      "state": "rescue_failed", "detail": repr(exc)[-600:]})
+
+
+def gateway_identity() -> dict | None:
+    """Ask the native control client, under the checkout's own interpreter, which gateway runs."""
+    code = (
+        "import json; from pathlib import Path; "
+        "from gateway.control_socket import identify_gateway; "
+        "from gateway.status import get_process_start_time; "
+        f"seen=identify_gateway(home=Path({str(HERMES_HOME)!r})); "
+        "valid=seen and get_process_start_time(seen['pid'])==seen.get('start_time'); "
+        "print(json.dumps({k:seen[k] for k in ('pid','start_time')} if valid else None))"
+    )
+    try:
+        proc = subprocess.run([str(LIVE / "scripts/run-in-hermes-env"), "python", "-c", code],
+                              cwd=str(LIVE), capture_output=True, text=True, timeout=300)
+        identity = json.loads(proc.stdout) if proc.returncode == 0 else None
+        if (isinstance(identity, dict) and isinstance(identity.get("pid"), int)
+                and identity["pid"] > 0 and identity.get("start_time")):
+            return identity
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def pending_gateway_adoption(entries: list[dict]) -> dict:
+    """Units known to sit in the tree unserved by a given gateway process (positive evidence only)."""
+    pending = {}
+    for entry in entries:
+        identity = entry.get("known_unserved_identity")
+        if (entry.get("status") == "active" and entry.get("effect", "gateway") == "gateway"
+                and isinstance(identity, dict) and identity.get("pid")
+                and identity.get("start_time")):
+            pending[entry["id"]] = dict(identity)
+    return pending
+
+
+def gateway_restart_needed(report: dict) -> bool:
+    """Compare what the gateway serves with what the tree holds, from observed process
+    identities, never from the updater's exit code."""
+    before, after = report.get("gateway_identity_before"), report.get("gateway_identity_after")
+    gateway_ids = {p["id"] for p in report["patches"] if p.get("effect") == "gateway"}
+    if before is None or after is None:
+        return bool(gateway_ids)  # unknown does not prove the update made the gateway load them
+    replaced = before != after
+    if not replaced and report.get("head_after") != report["head_before"]:
+        return True
+    if replaced:
+        served = {p["id"] for p in report["patches"]
+                  if p.get("state") in ("already_applied", "absorbed")}
+    else:
+        served = set(report["unapplied"]) | set(report.get("in_head_before", []))
+        served.update(p["id"] for p in report["patches"] if p.get("state") == "absorbed")
+        # Present before the update is not loaded by the still-running process.
+        served.difference_update(patch_id for patch_id, identity in
+                                 report.get("gateway_adoption_pending", {}).items()
+                                 if identity == before)
+        # A version adopted this run is other code than the one the running process loaded.
+        served.difference_update(p["id"] for p in report["patches"]
+                                 if p.get("file") and p.get("state") == "applied")
+    in_tree = {p["id"] for p in report["patches"]
+               if p["state"] in ("applied", "already_applied", "absorbed")}
+    return bool((in_tree ^ served) & gateway_ids)
+
+
+def restart_gateway(report: dict) -> None:
+    try:
+        res = subprocess.run(RESTART_CMD, cwd=str(HOME), capture_output=True, text=True,
+                             timeout=RESTART_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as exc:
+        report["restart_rc"] = None
+        report["alerts"].append(f"gateway restart failed: {type(exc).__name__}: {exc}")
+        return
+    report["restart_rc"] = res.returncode
+    report["restart_tail"] = "\n".join((res.stdout + res.stderr).strip().splitlines()[-4:])
+    if res.returncode != 0:
+        report["alerts"].append(f"gateway restart failed (rc={res.returncode})")
+
+
+def desktop_snapshot() -> dict | None:
+    """The Hermes desktop app built from this checkout, if it runs (macOS only)."""
+    release = (LIVE / "apps/desktop/release").resolve()
+    if sys.platform != "darwin" or not release.is_dir():
+        return None
+    code = f"release_path={str(release)!r}\n" + '''
+import json, psutil, subprocess
+from pathlib import Path
+release = Path(release_path)
+query = """function run(args) {
+  ObjC.import("AppKit");
+  const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(args[0]));
+  if (!app || app.isTerminated || ObjC.unwrap(app.bundleURL.path) !== args[1])
+    throw new Error("Desktop identity unavailable");
+  return String(Number(app.launchDate.timeIntervalSince1970));
+}"""
+apps = []
+for process in psutil.process_iter(['exe']):
+    executable = process.info.get('exe')
+    if not executable or not executable.endswith('/Contents/MacOS/Hermes'):
+        continue
+    path = Path(executable).resolve()
+    if release not in path.parents:
+        continue
+    birth = process.create_time()
+    bundle = str(path.parents[2])
+    result = subprocess.run(['/usr/bin/osascript', '-l', 'JavaScript', '-e', query,
+                             str(process.pid), bundle], capture_output=True, text=True, check=True)
+    if psutil.Process(process.pid).create_time() != birth:
+        raise RuntimeError('Desktop identity changed during inventory')
+    apps.append({'pid': process.pid, 'bundle': bundle, 'start_time': result.stdout.strip()})
+print(json.dumps(apps))
+'''
+    try:
+        result = subprocess.run([str(LIVE / "scripts/run-in-hermes-env"), "python", "-c", code],
+                                cwd=str(LIVE), capture_output=True, text=True, timeout=300)
+        apps = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise DesktopInventoryUnknown(f"desktop inventory unknown: {type(exc).__name__}") from exc
+    if not isinstance(apps, list) or len(apps) > 1:
+        raise DesktopInventoryUnknown("desktop inventory unknown or ambiguous")
+    return apps[0] if apps else None
+
+
+def reopen_desktop(app: dict) -> str:
+    """The native update stops a running app at the bundle swap; bring it back.
+
+    The inventory needs the environment the update may still be rebuilding. Unknown is not
+    stopped, and `open` stays safe either way: it only activates an app that already runs."""
+    state = "reopened"
+    try:
+        try:
+            if desktop_snapshot() is not None:
+                return "still_running"
+        except Exception:
+            state = "opened_inventory_unknown"
+        opened = subprocess.run(["/usr/bin/open", app["bundle"]], capture_output=True, text=True, timeout=60)
+    except Exception as exc:  # reopening is best effort, never a reason to lose the run's report
+        return f"failed: {type(exc).__name__}: {exc}"
+    return state if opened.returncode == 0 else f"open rc={opened.returncode}"
+
+
+def judge(report: dict) -> None:
+    """Turn the run's facts into alerts (they need a look) and notices (for information)."""
+    alerts, notices = report["alerts"], report["notices"]
+    if report.get("update_rc") not in (0, None):
+        alerts.append(f"native update rc={report.get('update_rc')}")
+    for r in report.get("receipts", []):
+        if r.get("outcome") != "success":
+            alerts.append(f"receipt {r['file']}: {r.get('outcome')} "
+                          f"({r.get('stop_reason') or r.get('user_action') or '-'})")
+    if report["branch"] != "main" and not (report["branch"] == "HEAD" and report["release_tag"]):
+        alerts.append(f"live tree on branch {report['branch']}, not main or a stable release")
+    for p in report["patches"]:
+        if p["state"] in ("conflict", "rejected_tests", "rescue_failed"):
+            still = " (still in the tree: taking it off failed)" if p.get("left_in_tree") else ""
+            alerts.append(f"unit {p['id']} set aside: {p['state']}{still}")
+        elif p["state"] == "absorbed":
+            notices.append(f"unit {p['id']} absorbed upstream: retired from the queue")
+        elif p.get("tests") == "untested" and p.get("tests_tail") != NO_TESTS:
+            alerts.append(f"unit {p['id']} applied without tests ({p.get('tests_tail')})")
+    if report.get("wip_outside_queue") and report.get("new_stashes"):  # no stash: still in the tree
+        alerts.append(f"{len(report['wip_outside_queue'])} change(s) outside the queue stashed by "
+                      f"the update, not reapplied: {', '.join(report['new_stashes'])}")
+
+
+def run(stamp: str) -> int:
+    """One run, under the queue lock."""
+    try:
+        queue = load_queue()
+        active = [p for p in queue["patches"] if p.get("status") == "active"]
+    except Exception as exc:  # nothing touched yet: an unreadable queue skips the update
+        write_early_report("skipped", f"queue unreadable: {type(exc).__name__}: {exc}")
+        print(f"patch-queue-update: queue unreadable ({exc}), giving up", file=sys.stderr)
+        return 1
+    inventory_unknown = None
+    try:
+        desktop = desktop_snapshot()
+    except Exception as exc:  # the run always goes on: only this read is unknown
+        desktop, inventory_unknown = None, f"{type(exc).__name__}: {exc}"
+    report: dict = {"schema": 1, "started_at": now_iso(), "live": str(LIVE),
+                    "branch": git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip(),
+                    "release_tag": release_tag_at_head(),
+                    "head_before": git("rev-parse", "HEAD").stdout.strip(),
+                    "unapplied": [], "in_head_before": [], "absent_before": [], "patches": [],
+                    "alerts": [], "notices": [],
+                    "gateway_adoption_pending": pending_gateway_adoption(active)}
+    if inventory_unknown:
+        report["desktop_inventory"] = inventory_unknown
+        report["alerts"].append(f"desktop app not inventoried before the update ({inventory_unknown}): "
+                                "if it was open, it will not be reopened")
+    start = time.time()
+    stashes_before = set(stash_shas())
+    phase = "unapply"
+    pending_interrupt = None
+    old_sigint, old_sigterm = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+    stop_requested = []
+
+    def on_signal(signum, frame):
+        if stop_requested:  # one stop request: a repeat must not cut the restoration short
+            return
+        stop_requested.append(signum)
+        raise KeyboardInterrupt(f"signal {signal.Signals(signum).name}")
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    try:
+        report["gateway_identity_before"] = gateway_identity()
+        unapply(active, report)
+        report["wip_outside_queue"] = porcelain()
+        phase = "update"
+        with open(REPORTS / f"run_{stamp}.log", "w", encoding="utf-8") as log:
+            try:
+                proc = subprocess.run(UPDATE_CMD, cwd=str(HOME), stdout=log, stderr=subprocess.STDOUT,
+                                      timeout=UPDATE_TIMEOUT)
+                report["update_rc"] = proc.returncode
+            except subprocess.TimeoutExpired:
+                report["update_rc"] = "timeout"
+        report["gateway_identity_after"] = gateway_identity()
+        report["receipts"] = new_receipts(start - 5)
+        report["head_after"] = git("rev-parse", "HEAD").stdout.strip()
+        report["new_stashes"] = sorted(set(stash_shas()) - stashes_before)
+        phase = "reapply"
+        reapply(active, report, queue)
+    except BaseException as exc:  # never leave the live tree without its patches
+        if not isinstance(exc, Exception):
+            pending_interrupt = exc
+            report["interrupted"] = True
+        report["alerts"].append(f"run failed during {phase}: {exc!r}")
+        try:
+            report.setdefault("head_after", git("rev-parse", "HEAD").stdout.strip())
+            report.setdefault("gateway_identity_after", None)
+            rescue_reapply(active, report, queue)
+        except BaseException as exc2:
+            report["alerts"].append(f"rescue reapply failed: {exc2!r}")
+    finally:
+        signal.signal(signal.SIGINT, old_sigint)
+        signal.signal(signal.SIGTERM, old_sigterm)
+
+    report["restart_needed"] = gateway_restart_needed(report)
+    if report["restart_needed"] and pending_interrupt is None:
+        restart_gateway(report)
+    if desktop is not None:
+        report["desktop_reopen"] = reopen_desktop(desktop)
+        if report["desktop_reopen"] not in ("still_running", "reopened", "opened_inventory_unknown"):
+            report["alerts"].append(f"desktop app stopped by the update and not reopened: "
+                                    f"{report['desktop_reopen']}")
+    judge(report)
+    report["finished_at"] = now_iso()
+    write_report(report, stamp)
+    print(f"patch-queue-update {stamp}: {report['head_before'][:10]} -> {str(report.get('head_after'))[:10]}, "
+          + (", ".join(f"{p['id']}={p['state']}" for p in report["patches"]) or "no active unit"))
+    for alert in report["alerts"]:
+        print("ALERT:", alert)
+    for notice in report["notices"]:
+        print("note:", notice)
+    if pending_interrupt is not None:
+        raise pending_interrupt
+    return 1 if report["alerts"] else 0
+
+
+def main() -> int:
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%dT%H%M%S")
+    try:
+        lock = open(QUEUE_DIR / LOCK_NAME, "a+")
+    except OSError as exc:
+        write_early_report("skipped", f"queue directory unusable: {exc}")
+        print(f"patch-queue-update: queue directory unusable ({exc})", file=sys.stderr)
+        return 1
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            write_early_report("skipped", "another run holds the lock")
+            print("patch-queue-update: another run holds the lock, giving up", file=sys.stderr)
+            return 1
+        return run(stamp)  # the lock spans the whole run, report included
+    finally:
+        lock.close()
+
+
+if __name__ == "__main__":
+    argparse.ArgumentParser(prog="patch-queue-update", description=__doc__,
+                            formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
+    sys.exit(main())
